@@ -29,6 +29,10 @@ func configureConsoleAddressTest(t *testing.T) {
 }
 
 func TestConsoleAddressPasswordResetEmailUsesTrustedOrigin(t *testing.T) {
+	previousLogin := common.PasswordLoginEnabled
+	common.PasswordLoginEnabled = true
+	t.Cleanup(func() { common.PasswordLoginEnabled = previousLogin })
+
 	for _, tc := range []struct{ name, console, expectedHost string }{
 		{"separate console", "https://console.example.com", "console.example.com"},
 		{"legacy server fallback", "", "api.example.com"},
@@ -39,7 +43,7 @@ func TestConsoleAddressPasswordResetEmailUsesTrustedOrigin(t *testing.T) {
 			system_setting.ConsoleAddress = tc.console
 			configureEmailDelivery(t, map[string]string{"EmailProvider": "smtp"})
 			mailbox := newSecurityMailbox(t)
-			email := "reset-console@example.com"
+			email := "reset+console@example.com"
 			require.NoError(t, model.DB.Model(user).Update("email", email).Error)
 			t.Cleanup(func() { common.DeleteKey(email, common.PasswordResetPurpose) })
 
@@ -51,6 +55,7 @@ func TestConsoleAddressPasswordResetEmailUsesTrustedOrigin(t *testing.T) {
 			c, _ := gin.CreateTestContext(response)
 			c.Request = request
 			SendPasswordResetEmail(c)
+			require.NoError(t, WaitForAccountEmails(t.Context()))
 			require.Equal(t, http.StatusOK, response.Code)
 			assert.Contains(t, response.Body.String(), `"success":true`)
 			mailbox.mutex.Lock()
@@ -68,7 +73,6 @@ func TestConsoleAddressPasswordResetEmailUsesTrustedOrigin(t *testing.T) {
 			token := resetURL.Query().Get("token")
 			require.NotEmpty(t, token)
 			assert.Len(t, resetURL.Query(), 2)
-
 		})
 	}
 }

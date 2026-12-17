@@ -39,6 +39,24 @@ func GetCurrentLogPath() string {
 	return currentLogPath
 }
 
+// CloseLogFile stops file logging and returns the log writers to the console.
+func CloseLogFile() error {
+	setupLogLock.Lock()
+	defer setupLogLock.Unlock()
+	currentLogPathMu.Lock()
+	file := currentLogFile
+	currentLogFile, currentLogPath = nil, ""
+	currentLogPathMu.Unlock()
+	if file == nil {
+		return nil
+	}
+
+	common.LogWriterMu.Lock()
+	defer common.LogWriterMu.Unlock()
+	gin.DefaultWriter, gin.DefaultErrorWriter = os.Stdout, os.Stderr
+	return file.Close()
+}
+
 func SetupLogger() {
 	defer func() {
 		setupLogWorking = false
