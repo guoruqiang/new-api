@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,6 +74,12 @@ var accessTokenExemptRoutes = []string{
 	// API key authentication (TokenAuthReadOnly).
 	"GET /api/usage/token/",
 	"GET /api/log/token",
+
+	// OAuth provider access tokens use their own scope checks. The OPTIONS
+	// route is the CORS preflight, which carries no credential.
+	"OPTIONS /api/v1/oauth/tokens",
+	"GET /api/v1/oauth/tokens",
+	"GET /api/v1/oauth/balance",
 }
 
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
@@ -89,6 +96,7 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	// A permission route that is also in the static table panics here.
 	require.NotPanics(t, func() {
 		SetApiRouter(engine)
+		SetOAuthRouter(engine)
 		SetDashboardRouter(engine)
 		SetRelayRouter(engine)
 		SetTaskPluginProtocolRouter(engine)
@@ -177,6 +185,73 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 			engine.ServeHTTP(recorder, req)
 			assert.Equal(t, tc.want, recorder.Code)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+		})
+	}
+}
+
+func TestOAuthTokensRouteCORSFollowsRegisteredRedirectOrigins(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.OAuthAccessToken{}))
+	settings := system_setting.GetOAuthServerSettings()
+	previousSettings := *settings
+	t.Cleanup(func() { *settings = previousSettings })
+	settings.Enabled = true
+	settings.RedirectURIs = "cherrystudio://oauth/callback\nhttp://127.0.0.1:5173/oauth/callback\nhttps://Chat.Example.com:443/oauth/callback"
+	user := model.User{Username: "oauth-cors", AffCode: "oauth-cors", Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "oauth-cors-key", Name: "oauth-cors", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	const accessToken = "oauth-cors-access-token"
+	require.NoError(t, model.CreateOAuthAccessToken(nil, &model.OAuthAccessToken{TokenHash: common.GenerateHMAC(accessToken), UserId: user.Id, ClientID: "oauth-cors-client", Scopes: "tokens:read", ExpiresAt: common.GetTimestamp() + 60}))
+
+	// Same order as SetRouter: SetRelayRouter gives the engine a CORS middleware
+	// that allows every origin, and it must not answer for this route.
+	engine := gin.New()
+	SetApiRouter(engine)
+	SetRelayRouter(engine)
+
+	const tokens = `{"data":[{"token":"sk-oauth-cors-key"}]}`
+	const invalidToken = `{"error":"invalid_token","error_description":"access token is invalid"}`
+	for _, tc := range []struct {
+		name, method, origin, bearer string
+		want                         int
+		allowOrigin, wantBody        string
+	}{
+		{name: "preflight from a registered origin", method: http.MethodOptions, origin: "http://127.0.0.1:5173", want: http.StatusNoContent, allowOrigin: "http://127.0.0.1:5173"},
+		{name: "preflight from another origin", method: http.MethodOptions, origin: "http://localhost:5173", want: http.StatusForbidden},
+		{name: "rejected token", method: http.MethodGet, origin: "http://127.0.0.1:5173", bearer: "unknown", want: http.StatusUnauthorized, allowOrigin: "http://127.0.0.1:5173", wantBody: invalidToken},
+		{name: "valid token", method: http.MethodGet, origin: "http://127.0.0.1:5173", bearer: accessToken, want: http.StatusOK, allowOrigin: "http://127.0.0.1:5173", wantBody: tokens},
+		{name: "redirect URI written with default port and upper case", method: http.MethodGet, origin: "https://chat.example.com", bearer: accessToken, want: http.StatusOK, allowOrigin: "https://chat.example.com", wantBody: tokens},
+		{name: "valid token from another origin", method: http.MethodGet, origin: "http://localhost:5173", bearer: accessToken, want: http.StatusOK, wantBody: tokens},
+		{name: "origin that extends a registered host", method: http.MethodGet, origin: "https://chat.example.com.evil.test", bearer: accessToken, want: http.StatusOK, wantBody: tokens},
+		{name: "custom scheme redirect URI is not a web origin", method: http.MethodGet, origin: "cherrystudio://oauth", bearer: accessToken, want: http.StatusOK, wantBody: tokens},
+		{name: "client outside a browser", method: http.MethodGet, bearer: accessToken, want: http.StatusOK, wantBody: tokens},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/api/v1/oauth/tokens", nil)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			wantMethods, wantHeaders := "", ""
+			if tc.method == http.MethodOptions {
+				req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+				req.Header.Set("Access-Control-Request-Headers", "authorization")
+				if tc.allowOrigin != "" {
+					wantMethods, wantHeaders = http.MethodGet, "Authorization"
+				}
+			} else {
+				req.Header.Set("Authorization", "Bearer "+tc.bearer)
+			}
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			require.Equal(t, tc.want, recorder.Code)
+			assert.Equal(t, tc.allowOrigin, strings.Join(recorder.Header().Values("Access-Control-Allow-Origin"), ","))
+			assert.Equal(t, wantMethods, recorder.Header().Get("Access-Control-Allow-Methods"))
+			assert.Equal(t, wantHeaders, recorder.Header().Get("Access-Control-Allow-Headers"))
+			assert.Empty(t, recorder.Header().Get("Access-Control-Allow-Credentials"))
+			assert.Contains(t, recorder.Header().Values("Vary"), "Origin")
+			if tc.wantBody != "" {
+				assert.JSONEq(t, tc.wantBody, recorder.Body.String())
+			}
 		})
 	}
 }

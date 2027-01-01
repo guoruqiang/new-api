@@ -4,6 +4,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Option struct {
@@ -84,6 +86,7 @@ func InitOptionMap() {
 	common.OptionMap["SystemName"] = common.SystemName
 	common.OptionMap["Logo"] = common.Logo
 	common.OptionMap["ServerAddress"] = ""
+	common.OptionMap["ConsoleAddress"] = system_setting.ConsoleAddress
 	common.OptionMap["TaskPublicAddress"] = system_setting.TaskPublicAddress
 	common.OptionMap["WorkerUrl"] = system_setting.WorkerUrl
 	common.OptionMap["WorkerValidKey"] = system_setting.WorkerValidKey
@@ -202,6 +205,8 @@ func LoadOptionsFromDatabase() error {
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	tokenLimitOptionMutex.Lock()
+	defer tokenLimitOptionMutex.Unlock()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -212,7 +217,12 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	var tokenLimits []Option
 	for _, option := range options {
+		if option.Key == operation_setting.MaxUserTokensOption || option.Key == operation_setting.InitialTokensOption {
+			tokenLimits = append(tokenLimits, *option)
+			continue
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -223,6 +233,55 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	applyTokenLimits(tokenLimits)
+	return nil
+}
+
+var tokenLimitOptionMutex sync.Mutex
+
+// Publish the limit and issuance rules in one snapshot, including on reload.
+func applyTokenLimits(options []Option) {
+	common.OptionMapRWMutex.Lock()
+	defer common.OptionMapRWMutex.Unlock()
+	for _, option := range options {
+		common.OptionMap[option.Key] = option.Value
+		handleConfigUpdate(option.Key, option.Value)
+	}
+}
+
+// UpdateTokenLimits also accepts a limit-only write from older clients. Writing
+// the limit first serializes both paths on the same row across nodes.
+func UpdateTokenLimits(maxTokens int, initialTokens string) error {
+	tokenLimitOptionMutex.Lock()
+	defer tokenLimitOptionMutex.Unlock()
+	options := []Option{{Key: operation_setting.MaxUserTokensOption, Value: strconv.Itoa(maxTokens)}}
+	if initialTokens != "" {
+		options = append(options, Option{Key: operation_setting.InitialTokensOption, Value: initialTokens})
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&options).Error; err != nil {
+			return err
+		}
+		if initialTokens == "" {
+			// Check the stored rules, which may be newer than the local cache.
+			// Leave an unsaved environment default unsaved.
+			var policy Option
+			if err := tx.Where(&Option{Key: operation_setting.InitialTokensOption}).Find(&policy).Error; err != nil {
+				return err
+			}
+			if policy.Value != "" {
+				if _, err := operation_setting.ParseInitialTokens(policy.Value, maxTokens); err != nil {
+					return err
+				}
+				options = append(options, policy)
+			}
+		}
+		return bumpSyncTopic(tx, SyncTopicOptions)
+	})
+	if err != nil {
+		return err
+	}
+	applyTokenLimits(options)
 	return nil
 }
 
@@ -237,6 +296,9 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == "ConsoleAddress" {
+		return system_setting.ValidateConsoleAddress(value)
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
@@ -526,6 +588,8 @@ func updateOptionMap(key string, value string) (err error) {
 		common.SMTPToken = value
 	case "ServerAddress":
 		system_setting.ServerAddress = value
+	case "ConsoleAddress":
+		system_setting.ConsoleAddress = strings.TrimRight(strings.TrimSpace(value), "/")
 	case "TaskPublicAddress":
 		system_setting.TaskPublicAddress = value
 	case "WorkerUrl":

@@ -70,10 +70,9 @@ const SECURITY_SECTIONS = [
     titleKey: 'Token Limits',
     build: (settings: SecuritySettings) => (
       <TokenLimitSection
-        defaultValues={{
-          'token_setting.max_user_tokens':
-            settings['token_setting.max_user_tokens'],
-        }}
+        maxUserTokens={settings['token_setting.max_user_tokens']}
+        initialTokens={settings['token_setting.initial_tokens']}
+        groups={settings['token_setting.initial_token_groups']}
       />
     ),
   },

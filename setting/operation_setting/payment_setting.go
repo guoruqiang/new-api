@@ -8,15 +8,24 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 )
 
-type PaymentSetting struct {
-	AmountOptions  []int           `json:"amount_options"`
-	AmountDiscount map[int]float64 `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
+type PaymentAutoSwitchGroupRule struct {
+	ThresholdUSD float64 `json:"threshold_usd"`
+	Group        string  `json:"group"`
+}
 
-	ComplianceConfirmed    bool   `json:"compliance_confirmed"`
-	ComplianceTermsVersion string `json:"compliance_terms_version"`
-	ComplianceConfirmedAt  int64  `json:"compliance_confirmed_at"`
-	ComplianceConfirmedBy  int    `json:"compliance_confirmed_by"`
-	ComplianceConfirmedIP  string `json:"compliance_confirmed_ip"`
+type PaymentSetting struct {
+	AmountOptions                []int                        `json:"amount_options"`
+	AmountDiscount               map[int]float64              `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
+	AutoSwitchGroupEnabled       bool                         `json:"auto_switch_group_enabled"`
+	AutoSwitchGroupOnlyNewTopups bool                         `json:"auto_switch_group_only_new_topups"`
+	AutoSwitchGroupEnabledFrom   int64                        `json:"auto_switch_group_enabled_from"`
+	AutoSwitchGroupBaseGroup     string                       `json:"auto_switch_group_base_group"`
+	AutoSwitchGroupRules         []PaymentAutoSwitchGroupRule `json:"auto_switch_group_rules"`
+	ComplianceConfirmed          bool                         `json:"compliance_confirmed"`
+	ComplianceTermsVersion       string                       `json:"compliance_terms_version"`
+	ComplianceConfirmedAt        int64                        `json:"compliance_confirmed_at"`
+	ComplianceConfirmedBy        int                          `json:"compliance_confirmed_by"`
+	ComplianceConfirmedIP        string                       `json:"compliance_confirmed_ip"`
 
 	// 易支付签名方式：MD5 使用 EpayKey；RSA 使用商户私钥签名请求、平台公钥验证回调。
 	EpaySignType           string `json:"epay_sign_type"`
@@ -37,8 +46,10 @@ const (
 
 // 默认配置
 var paymentSetting = PaymentSetting{
-	AmountOptions:  []int{10, 20, 50, 100, 200, 500},
-	AmountDiscount: map[int]float64{},
+	AmountOptions:            []int{10, 20, 50, 100, 200, 500},
+	AmountDiscount:           map[int]float64{},
+	AutoSwitchGroupBaseGroup: "default",
+	AutoSwitchGroupRules:     []PaymentAutoSwitchGroupRule{},
 	// 没有保存过签名方式的站点按 MD5 运行，升级后行为不变。
 	EpaySignType: EpaySignTypeMD5,
 }
@@ -50,6 +61,14 @@ func init() {
 
 func GetPaymentSetting() *PaymentSetting {
 	return &paymentSetting
+}
+
+func NormalizePaymentAutoSwitchGroupBaseGroup(group string) string {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		return "default"
+	}
+	return group
 }
 
 func IsPaymentComplianceConfirmed() bool {

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -18,6 +19,8 @@ import (
 )
 
 const UserNameMaxLength = 20
+
+var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 var userSortColumns = map[string]string{
 	"id":            "id",
@@ -630,6 +633,9 @@ func (user *User) prepareForInsert(tx *gorm.DB) error {
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
 	}
+	if !usernamePattern.MatchString(user.Username) {
+		return errors.New("用户名只能包含字母、数字、下划线和中划线")
+	}
 	if user.Password == "" {
 		return nil
 	}
@@ -673,32 +679,6 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 	if count > 0 {
 		return ErrEmailAlreadyTaken
 	}
-	return nil
-}
-
-func (user *User) Insert(inviterId int) error {
-	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
-			if err := user.prepareForInsert(tx); err != nil {
-				return err
-			}
-			user.Quota = common.QuotaForNewUser
-			user.AffCode = common.GetRandomString(4)
-
-			// 初始化用户设置，包括默认的边栏配置
-			if user.Setting == "" {
-				defaultSetting := dto.UserSetting{}
-				// 这里暂时不设置SidebarModules，因为需要在用户创建后根据角色设置
-				user.SetSetting(defaultSetting)
-			}
-
-			return tx.Create(user).Error
-		})
-	}); err != nil {
-		return err
-	}
-
-	user.finishInsert(inviterId)
 	return nil
 }
 

@@ -70,6 +70,7 @@ func GetStatus(c *gin.Context) {
 		"wechat_qrcode":               common.WeChatAccountQRCodeImageURL,
 		"wechat_login":                common.WeChatAuthEnabled,
 		"server_address":              system_setting.ServerAddress,
+		"console_address":             system_setting.ConsoleAddress,
 		"turnstile_check":             common.TurnstileCheckEnabled,
 		"turnstile_site_key":          common.TurnstileSiteKey,
 		"docs_link":                   operation_setting.GetGeneralSetting().DocsLink,
@@ -325,7 +326,7 @@ func deliverPasswordResetEmail(email, lang, requestID string) {
 		return
 	}
 	common.OptionMapRWMutex.RLock()
-	enabled, serverAddress := common.PasswordLoginEnabled, system_setting.ServerAddress
+	enabled := common.PasswordLoginEnabled
 	systemName := map[string]any{"SystemName": common.SystemName}
 	common.OptionMapRWMutex.RUnlock()
 	if !enabled {
@@ -335,7 +336,7 @@ func deliverPasswordResetEmail(email, lang, requestID string) {
 		lang = preferred
 	}
 	code := common.GenerateVerificationCode(0)
-	link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", serverAddress, url.QueryEscape(storedEmail), url.QueryEscape(code))
+	link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system_setting.GetConsoleAddress(), url.QueryEscape(storedEmail), url.QueryEscape(code))
 	linkParams := map[string]any{"Link": link}
 	subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
 	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s </p><p>%s</p>",

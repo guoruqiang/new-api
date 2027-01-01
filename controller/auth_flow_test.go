@@ -15,11 +15,17 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gin-gonic/gin"
@@ -293,6 +299,51 @@ func TestSecurityLoginSessionFailureRollsBackChallengeConsumption(t *testing.T) 
 	count, err := model.CountActiveUserSessions(user.Id, time.Now().Unix())
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, count)
+}
+
+func TestWeChatLoginDoesNotRegisterUnboundIdentity(t *testing.T) {
+	previousDB := model.DB
+	previousType := common.MainDatabaseType()
+	previousRegisterEnabled := common.RegisterEnabled
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	connection, err := db.DB()
+	require.NoError(t, err)
+	connection.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, connection.Close()) })
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.RegisterEnabled = true
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.RegisterEnabled = previousRegisterEnabled
+	})
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		assert.Equal(t, "unbound-code", request.URL.Query().Get("code"))
+		_, _ = writer.Write([]byte(`{"success":true,"data":"unbound-wechat"}`))
+	}))
+	t.Cleanup(upstream.Close)
+	previousEnabled, previousAddress := common.WeChatAuthEnabled, common.WeChatServerAddress
+	common.WeChatAuthEnabled, common.WeChatServerAddress = true, upstream.URL
+	t.Cleanup(func() { common.WeChatAuthEnabled, common.WeChatServerAddress = previousEnabled, previousAddress })
+	var before int64
+	require.NoError(t, model.DB.Model(&model.User{}).Count(&before).Error)
+	response := securityEnrollmentRequest("GET", "/api/oauth/wechat?code=unbound-code", "", "", service.AuthIdentity{}, WeChatAuth)
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.False(t, result.Success)
+	assert.Equal(t, "This WeChat account is not linked. Register with an email or sign in and link WeChat first.", result.Message)
+	assert.Empty(t, response.Header().Values("Set-Cookie"))
+	var after int64
+	require.NoError(t, model.DB.Model(&model.User{}).Count(&after).Error)
+	assert.Equal(t, before, after)
+	assert.False(t, model.IsWeChatIdAlreadyTaken("unbound-wechat"))
 }
 
 func TestSecurityLoginFactorStateDoesNotAddPasswordLoginQueries(t *testing.T) {
@@ -1165,4 +1216,252 @@ func TestOAuthRegistrationPersistsInviter(t *testing.T) {
 			assert.Equal(t, tc.want, stored.InviterId, "login must not reassign the inviter")
 		})
 	}
+}
+
+func TestInitialTokens(t *testing.T) {
+	root, _, member := setupAdminUserTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.SystemTask{}))
+	_, credential := createAccessTokenTestSession(t, root.Id, "root-token-limits")
+	_, memberCredential := createAccessTokenTestSession(t, member.Id, "member-token-limits")
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","auto":"Auto"}`))
+	oldSettings, oldOptions := *operation_setting.GetTokenSetting(), common.OptionMap
+	oldEnv, oldAuto := constant.GenerateDefaultToken, setting.DefaultUseAutoGroup
+	oldRegister, oldPassword, oldEmail := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	oldQuota := common.QuotaForNewUser
+	t.Cleanup(func() {
+		*operation_setting.GetTokenSetting(), common.OptionMap = oldSettings, oldOptions
+		constant.GenerateDefaultToken, setting.DefaultUseAutoGroup = oldEnv, oldAuto
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = oldRegister, oldPassword, oldEmail
+		common.QuotaForNewUser = oldQuota
+	})
+	*operation_setting.GetTokenSetting() = operation_setting.TokenSetting{MaxUserTokens: 10}
+	common.OptionMap = map[string]string{"token_setting.max_user_tokens": "10"}
+	constant.GenerateDefaultToken, setting.DefaultUseAutoGroup = true, true
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, false
+	common.QuotaForNewUser = 0
+
+	engine := gin.New()
+	engine.Use(middleware.I18n())
+	engine.PUT("/api/option/token_limits", middleware.RootAuth(), UpdateTokenLimits)
+	engine.GET("/api/option/", middleware.RootAuth(), GetOptions)
+	engine.PUT("/api/option/", middleware.RootAuth(), UpdateOption)
+	engine.POST("/api/user/register", Register)
+	engine.POST("/api/user/", middleware.AdminAuth(), CreateUser)
+	const endpoint = "/api/option/token_limits"
+	const policy = `{"enabled":true,"rules":[{"group":"","count":1},{"group":"default","count":2},{"group":"vip","count":1},{"group":"auto","count":1}]}`
+	const payload = `{"max_user_tokens":5,"initial_tokens":` + policy + `}`
+
+	t.Run("legacy defaults and root access", func(t *testing.T) {
+		response := accessTokenRequest(engine, "GET", "/api/option/", credential, "", "")
+		var result struct {
+			Data []model.Option `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		options := make(map[string]string)
+		for _, option := range result.Data {
+			options[option.Key] = option.Value
+		}
+		assert.JSONEq(t, `{"enabled":true,"rules":[{"group":"auto","count":1}]}`, options[operation_setting.InitialTokensOption])
+		assert.JSONEq(t, `["auto","default","vip"]`, options["token_setting.initial_token_groups"])
+		assert.Equal(t, http.StatusUnauthorized, accessTokenRequest(engine, "PUT", endpoint, "", "", payload).Code)
+		assert.Equal(t, http.StatusForbidden, accessTokenRequest(engine, "PUT", endpoint, memberCredential, "", payload).Code)
+		reader, _ := createScopedAccessToken(t, root.Id, time.Now().Unix()+3600, "option:read")
+		expired, _ := createScopedAccessToken(t, root.Id, time.Now().Unix()-1, "option:write")
+		assert.Equal(t, http.StatusForbidden, accessTokenRequest(engine, "PUT", endpoint, reader, "", payload).Code)
+		assert.Equal(t, http.StatusUnauthorized, accessTokenRequest(engine, "PUT", endpoint, expired, "", payload).Code)
+		response = accessTokenRequest(engine, "PUT", "/api/option/", credential, "", `{"key":"token_setting.max_user_tokens","value":10}`)
+		require.Contains(t, response.Body.String(), `"success":true`)
+		assert.Empty(t, operation_setting.GetTokenSetting().InitialTokens)
+		response = accessTokenRequest(engine, "POST", "/api/user/register", "", "", `{"username":"legacy","password":"User-password-123"}`)
+		require.Contains(t, response.Body.String(), `"success":true`)
+		var tokens []model.Token
+		require.NoError(t, model.DB.Find(&tokens).Error)
+		require.Len(t, tokens, 1)
+		assert.Equal(t, "auto", tokens[0].Group)
+
+		constant.GenerateDefaultToken, setting.DefaultUseAutoGroup = false, false
+		t.Cleanup(func() { constant.GenerateDefaultToken, setting.DefaultUseAutoGroup = true, true })
+		response = accessTokenRequest(engine, "POST", "/api/user/register", "", "", `{"username":"no-env","password":"User-password-123"}`)
+		require.Contains(t, response.Body.String(), `"success":true`)
+		var count int64
+		require.NoError(t, model.DB.Model(&model.Token{}).Count(&count).Error)
+		assert.EqualValues(t, 1, count)
+	})
+
+	t.Run("reject invalid rules and bypasses without changing the limit", func(t *testing.T) {
+		for _, raw := range []string{
+			`null`, `{}`, `{"enabled":true,"rules":[]}`,
+			`{"enabled":true,"rules":[{"count":1}]}`,
+			`{"enabled":true,"rules":[{"group":null,"count":1}]}`,
+			`{"enabled":true,"rules":[{"group":"","count":0}]}`,
+			`{"enabled":true,"rules":[{"group":"","count":1.5}]}`,
+			`{"enabled":true,"rules":[{"group":"","count":1},{"group":"","count":1}]}`,
+			`{"enabled":true,"rules":[{"group":"vip","count":2},{"group":"","count":9223372036854775807}]}`,
+			`{"enabled":true,"rules":[{"group":"svip","count":1}]}`,
+		} {
+			response := accessTokenRequest(engine, "PUT", endpoint, credential, "", `{"max_user_tokens":2,"initial_tokens":`+raw+`}`)
+			assert.Contains(t, response.Body.String(), `"success":false`, raw)
+		}
+		response := accessTokenRequest(engine, "PUT", "/api/option/", credential, "", `{"key":"token_setting.initial_tokens","value":"{}"}`)
+		assert.Contains(t, response.Body.String(), `"success":false`)
+		assert.Equal(t, 10, operation_setting.GetMaxUserTokens())
+		assert.Empty(t, operation_setting.GetTokenSetting().InitialTokens)
+	})
+
+	writer, _ := createScopedAccessToken(t, root.Id, time.Now().Unix()+3600, "option:write")
+	response := accessTokenRequest(engine, "PUT", endpoint, writer, "", payload)
+	require.Contains(t, response.Body.String(), `"success":true`, response.Body.String())
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "option.update").Find(&audits).Error)
+	data, err := common.Marshal(audits)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), operation_setting.InitialTokensOption)
+	assert.False(t, strings.Contains(string(data), writer))
+	response = accessTokenRequest(engine, "PUT", "/api/option/", credential, "", `{"key":"token_setting.max_user_tokens","value":4}`)
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	require.Equal(t, 5, operation_setting.GetMaxUserTokens())
+
+	t.Run("failed settings sync rolls back both options", func(t *testing.T) {
+		require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register("fail_token_sync", func(tx *gorm.DB) {
+			if tx.Statement.Table == "system_tasks" {
+				tx.AddError(errors.New("private sync error"))
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, model.DB.Callback().Create().Remove("fail_token_sync")) })
+		res := accessTokenRequest(engine, "PUT", endpoint, credential, "", `{"max_user_tokens":2,"initial_tokens":{"enabled":false,"rules":[]}}`)
+		assert.Contains(t, res.Body.String(), `"success":false`)
+		assert.NotContains(t, res.Body.String(), "private sync error")
+		assert.Equal(t, 5, operation_setting.GetMaxUserTokens())
+		assert.JSONEq(t, policy, operation_setting.TokenSettingsSnapshot().InitialTokens)
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		assert.Equal(t, 5, operation_setting.GetMaxUserTokens())
+		assert.JSONEq(t, policy, operation_setting.TokenSettingsSnapshot().InitialTokens)
+	})
+
+	t.Run("password and admin creation", func(t *testing.T) {
+		for _, tc := range []struct{ user, path, auth string }{
+			{"signup", "/api/user/register", ""},
+			{"managed", "/api/user/", memberCredential},
+		} {
+			body := fmt.Sprintf(`{"username":%q,"password":"User-password-123","role":1,"group":"vip"}`, tc.user)
+			if tc.user == "managed" {
+				// A non-root administrator can create common users without assigning permissions.
+				require.NoError(t, model.DB.Model(member).Update("role", common.RoleAdminUser).Error)
+			}
+			res := accessTokenRequest(engine, "POST", tc.path, tc.auth, "", body)
+			require.Contains(t, res.Body.String(), `"success":true`, res.Body.String())
+			var user model.User
+			require.NoError(t, model.DB.Where("username = ?", tc.user).First(&user).Error)
+			var tokens []model.Token
+			require.NoError(t, model.DB.Where("user_id = ?", user.Id).Order("id").Find(&tokens).Error)
+			require.Len(t, tokens, 5)
+			keys := make(map[string]bool)
+			for i, group := range []string{"", "default", "default", "vip", "auto"} {
+				token := tokens[i]
+				assert.Equal(t, group, token.Group)
+				assert.Equal(t, int64(-1), token.ExpiredTime)
+				assert.True(t, token.UnlimitedQuota && token.AllowUserQuotaQuery && !token.ModelLimitsEnabled)
+				require.NotEmpty(t, token.Key)
+				assert.False(t, keys[token.Key])
+				keys[token.Key] = true
+				assert.False(t, strings.Contains(res.Body.String(), token.Key))
+			}
+			assert.Contains(t, tokens[0].Name, user.Username)
+			assert.Equal(t, user.Username+"-default-1", tokens[1].Name)
+			assert.Equal(t, user.Username+"-default-2", tokens[2].Name)
+		}
+	})
+
+	t.Run("built-in and custom OAuth only on first registration", func(t *testing.T) {
+		for _, provider := range []oauth.Provider{&oauth.GitHubProvider{}, oauth.NewGenericOAuthProvider(&model.CustomOAuthProvider{Id: 1, Name: "Custom", Slug: "custom"})} {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			identity := &oauth.OAuthUser{ProviderUserID: "id-" + provider.GetName(), Username: "user-" + provider.GetName()}
+			created, _, err := findOrCreateOAuthUser(ctx, provider, identity, &oauth.OAuthToken{}, "")
+			require.NoError(t, err)
+			again, _, err := findOrCreateOAuthUser(ctx, provider, identity, &oauth.OAuthToken{}, "")
+			require.NoError(t, err)
+			require.Equal(t, created.Id, again.Id)
+			n, err := model.CountUserTokens(created.Id)
+			require.NoError(t, err)
+			assert.EqualValues(t, 5, n)
+		}
+	})
+
+	t.Run("revoked groups are skipped without fallback", func(t *testing.T) {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+		res := accessTokenRequest(engine, "POST", "/api/user/register", "", "", `{"username":"reduced","password":"User-password-123"}`)
+		require.Contains(t, res.Body.String(), `"success":true`)
+		var user model.User
+		require.NoError(t, model.DB.Where("username = ?", "reduced").First(&user).Error)
+		var groups []string
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("user_id = ?", user.Id).Order("id").Pluck("group", &groups).Error)
+		assert.Equal(t, []string{"", "default", "default"}, groups)
+	})
+
+	t.Run("token insert failure rolls back the account", func(t *testing.T) {
+		var before, after int64
+		require.NoError(t, model.DB.Model(&model.Token{}).Count(&before).Error)
+		require.NoError(t, model.DB.Callback().Create().After("gorm:create").Register("fail_initial_tokens", func(tx *gorm.DB) {
+			if tx.Statement.Table == "tokens" {
+				tx.AddError(errors.New("private insertion error"))
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, model.DB.Callback().Create().Remove("fail_initial_tokens")) })
+		res := accessTokenRequest(engine, "POST", "/api/user/register", "", "", `{"username":"rollback","password":"User-password-123"}`)
+		assert.Contains(t, res.Body.String(), `"success":false`)
+		assert.NotContains(t, res.Body.String(), "private insertion error")
+		require.NoError(t, model.DB.Model(&model.Token{}).Count(&after).Error)
+		assert.Equal(t, before, after)
+		exists, err := model.CheckUserExistOrDeleted("rollback", "")
+		require.NoError(t, err)
+		assert.False(t, exists)
+	})
+
+	t.Run("explicit disable survives reload and retains the rules", func(t *testing.T) {
+		var before, after int64
+		require.NoError(t, model.DB.Model(&model.Token{}).Count(&before).Error)
+		disabled := strings.Replace(payload, `"enabled":true`, `"enabled":false`, 1)
+		disabled = strings.Replace(disabled, `"max_user_tokens":5`, `"max_user_tokens":1`, 1)
+		res := accessTokenRequest(engine, "PUT", endpoint, credential, "", disabled)
+		require.Contains(t, res.Body.String(), `"success":true`)
+		*operation_setting.GetTokenSetting() = operation_setting.TokenSetting{MaxUserTokens: 10}
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		assert.JSONEq(t, strings.Replace(policy, "true", "false", 1), operation_setting.TokenSettingsSnapshot().InitialTokens)
+		assert.Equal(t, 1, operation_setting.GetMaxUserTokens())
+		res = accessTokenRequest(engine, "POST", "/api/user/register", "", "", `{"username":"disabled","password":"User-password-123"}`)
+		require.Contains(t, res.Body.String(), `"success":true`)
+		require.NoError(t, model.DB.Model(&model.Token{}).Count(&after).Error)
+		assert.Equal(t, before, after)
+	})
+
+	t.Run("multiple inherited tokens retain usable names and are issued once", func(t *testing.T) {
+		constant.GenerateDefaultToken = false
+		group := strings.Repeat("分组", 9)
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(fmt.Sprintf(`{"default":1,%q:1}`, group)))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(fmt.Sprintf(`{"default":"Default",%q:"Long group"}`, group)))
+		config := fmt.Sprintf(`{"max_user_tokens":52,"initial_tokens":{"enabled":true,"rules":[{"group":"","count":51},{"group":%q,"count":1}]}}`, group)
+		res := accessTokenRequest(engine, "PUT", endpoint, credential, "", config)
+		require.Contains(t, res.Body.String(), `"success":true`)
+		username := "batch-user"
+		body := fmt.Sprintf(`{"username":%q,"password":"User-password-123"}`, username)
+		res = accessTokenRequest(engine, "POST", "/api/user/register", "", "", body)
+		require.Contains(t, res.Body.String(), `"success":true`, res.Body.String())
+		res = accessTokenRequest(engine, "POST", "/api/user/register", "", "", body)
+		require.Contains(t, res.Body.String(), `"success":false`)
+		var user model.User
+		require.NoError(t, model.DB.Where("username = ?", username).First(&user).Error)
+		var tokens []model.Token
+		require.NoError(t, model.DB.Where("user_id = ?", user.Id).Order("id").Find(&tokens).Error)
+		require.Len(t, tokens, 52)
+		for i, token := range tokens[:51] {
+			assert.Empty(t, token.Group)
+			assert.True(t, strings.HasSuffix(token.Name, fmt.Sprintf("-%d", i+1)))
+		}
+		last := tokens[51]
+		assert.Equal(t, group, last.Group)
+		assert.True(t, utf8.ValidString(last.Name))
+		assert.LessOrEqual(t, len(last.Name), 50)
+		assert.True(t, strings.HasSuffix(last.Name, "-1"))
+	})
 }

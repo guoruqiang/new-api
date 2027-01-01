@@ -49,6 +49,7 @@ async function renderAuthPage(page: typeof SignUp, status: SystemStatus) {
     </QueryClientProvider>
   )
   await screen.findByRole('heading', { level: 2 })
+  return client
 }
 
 afterEach(() => {
@@ -64,6 +65,7 @@ it('hides registration and email delivery when registration is closed', async ()
   expect(screen.queryByRole('button', { name: 'Send code' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Create account' })).toBeNull()
   expect(screen.queryByRole('button', { name: /GitHub/ })).toBeNull()
+  expect(screen.queryByText(/edu\.cn/)).toBeNull()
   expect(screen.getByRole('link', { name: 'Sign in' })).toBeVisible()
 })
 
@@ -76,13 +78,38 @@ it('keeps third-party registration available when password registration is close
   })
   expect(screen.queryByRole('button', { name: 'Send code' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Create account' })).toBeNull()
+  expect(screen.queryByText(/edu\.cn/)).toBeNull()
   expect(screen.getByRole('button', { name: /GitHub/ })).toBeEnabled()
 })
 
 it('allows registration without sending mail when email verification is off', async () => {
   await renderAuthPage(SignUp, { email_verification: false })
   expect(screen.queryByRole('button', { name: 'Send code' })).toBeNull()
+  expect(screen.queryByText(/edu\.cn/)).toBeNull()
   expect(screen.getByRole('button', { name: 'Create account' })).toBeEnabled()
+})
+
+it('describes the education email requirement on the registration email field', async () => {
+  await renderAuthPage(SignUp, { email_verification: true })
+  expect(
+    screen.getByRole('textbox', { name: /email/i })
+  ).toHaveAccessibleDescription(/education email.*edu\.cn/)
+})
+
+it('requires fresh consent when the registration agreement is re-enabled', async () => {
+  const user = userEvent.setup()
+  const client = await renderAuthPage(SignUp, { user_agreement_enabled: true })
+  const submit = screen.getByRole('button', { name: 'Create account' })
+  expect(submit).toBeDisabled()
+  await user.click(screen.getByRole('checkbox'))
+  expect(submit).toBeEnabled()
+
+  client.setQueryData(STATUS_QUERY_KEY, { user_agreement_enabled: false })
+  await waitFor(() => expect(screen.queryByRole('checkbox')).toBeNull())
+  expect(submit).toBeEnabled()
+  client.setQueryData(STATUS_QUERY_KEY, { user_agreement_enabled: true })
+  expect(await screen.findByRole('checkbox')).not.toBeChecked()
+  expect(submit).toBeDisabled()
 })
 
 it('does not offer a reset email on a direct visit when password login is off', async () => {

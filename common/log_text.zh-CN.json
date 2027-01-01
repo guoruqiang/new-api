@@ -743,6 +743,8 @@
   "settle task billing error: %s": "任务计费结算出错: %s",
   "setup log is already working": "日志正在初始化，跳过本次调用",
   "skip password reset email for %s: %s": "未向 %s 发送密码重置邮件: %s",
+  "skipped initial tokens for user %d: group %q is unavailable": "已跳过用户 %d 的初始令牌，分组 %q 不可用",
+  "skipped initial tokens for user %d: invalid configuration": "已跳过用户 %d 的初始令牌，配置无效",
   "skipped %d options rows with empty keys while rebuilding the primary key": "重建主键时跳过了 %d 行键为空的 options 记录",
   "stacktrace from panic: %s": "panic 堆栈: %s",
   "start pyroscope error : %v": "启动 pyroscope 出错: %v",

@@ -43,7 +43,10 @@ func ValidateAccountEmail(email string) (string, error) {
 		return "", ErrAccountEmailInvalid
 	}
 	if common.EmailDomainRestrictionEnabled {
-		allowed := slices.Contains(common.EmailDomainWhitelist, parts[1])
+		allowed := slices.ContainsFunc(common.EmailDomainWhitelist, func(entry string) bool {
+			domain := strings.ToLower(strings.TrimSpace(entry))
+			return domain != "" && (parts[1] == domain || strings.HasSuffix(parts[1], "."+domain))
+		})
 		if !allowed {
 			return "", ErrAccountEmailRestricted
 		}

@@ -62,6 +62,13 @@ function PaymentFixture(props: { values: PaymentValues }) {
       <div ref={setActions} />
       <PaymentSettingsSection
         defaultValues={props.values}
+        autoSwitchGroupDefaults={{
+          enabled: false,
+          onlyNewTopups: false,
+          enabledFrom: 0,
+          baseGroup: 'default',
+          rules: '[]',
+        }}
         waffoDefaultValues={{
           WaffoEnabled: false,
           WaffoApiKey: '',

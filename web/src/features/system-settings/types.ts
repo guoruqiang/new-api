@@ -49,6 +49,18 @@ export type UpdateOptionResponse = {
   message: string
 }
 
+export type PaymentAutoSwitchGroupRule = {
+  threshold_usd: number
+  group: string
+}
+
+export type PaymentAutoSwitchGroupRequest = {
+  enabled: boolean
+  only_new_topups: boolean
+  base_group: string
+  rules: PaymentAutoSwitchGroupRule[]
+}
+
 export interface PasskeyDomainChange {
   rp_id: string
   legacy_rp_ids: string
@@ -158,6 +170,7 @@ export type SiteSettings = {
   About: string
   HomePageContent: string
   ServerAddress: string
+  ConsoleAddress: string
   TaskPublicAddress: string
   'general_setting.docs_link': string
   'legal.user_agreement': string
@@ -189,6 +202,14 @@ export type AuthSettings = {
   'oidc.authorization_endpoint': string
   'oidc.token_endpoint': string
   'oidc.user_info_endpoint': string
+  'oauth_server.enabled': boolean
+  'oauth_server.client_name': string
+  'oauth_server.client_id': string
+  'oauth_server.client_secret': string
+  'oauth_server.redirect_uris': string
+  'oauth_server.allowed_scopes': string
+  'oauth_server.is_public': boolean
+  'oauth_server.require_pkce': boolean
   TelegramOAuthEnabled: boolean
   'telegram.client_id': string
   'telegram.client_secret': string
@@ -325,6 +346,11 @@ export type BillingSettings = {
   PayMethods: string
   'payment_setting.amount_options': string
   'payment_setting.amount_discount': string
+  'payment_setting.auto_switch_group_enabled': boolean
+  'payment_setting.auto_switch_group_only_new_topups': boolean
+  'payment_setting.auto_switch_group_enabled_from': number
+  'payment_setting.auto_switch_group_base_group': string
+  'payment_setting.auto_switch_group_rules': string
   'payment_setting.epay_sign_type': string
   'payment_setting.epay_merchant_private_key': string
   'payment_setting.epay_platform_public_key': string
@@ -410,6 +436,14 @@ export type OperationsSettings = {
   'perf_metrics_setting.retention_days': number
 }
 
+export type TokenLimitsRequest = {
+  max_user_tokens: number
+  initial_tokens: {
+    enabled: boolean
+    rules: { group: string; count: number }[]
+  }
+}
+
 export type SecuritySettings = {
   ModelRequestRateLimitEnabled: boolean
   ModelRequestRateLimitCount: number
@@ -425,6 +459,8 @@ export type SecuritySettings = {
   'fetch_setting.allowed_ports': number[]
   'fetch_setting.apply_ip_filter_for_domain': boolean
   'token_setting.max_user_tokens': number
+  'token_setting.initial_tokens': string
+  'token_setting.initial_token_groups': string[]
 }
 
 export type UpstreamChannel = {

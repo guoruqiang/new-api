@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -81,20 +80,8 @@ func WeChatAuth(c *gin.Context) {
 			return
 		}
 	} else {
-		if common.RegisterEnabled {
-			user.Username = "wechat_" + strconv.Itoa(model.GetMaxUserId()+1)
-			user.DisplayName = "WeChat User"
-			user.Role = common.RoleCommonUser
-			user.Status = common.UserStatusEnabled
-
-			if err := user.Insert(0); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-		} else {
-			common.ApiErrorT(c, "New user registration has been disabled by administrator")
-			return
-		}
+		common.ApiErrorT(c, "This WeChat account is not linked. Register with an email or sign in and link WeChat first.")
+		return
 	}
 
 	if user.Status != common.UserStatusEnabled {

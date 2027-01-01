@@ -26,6 +26,8 @@ import type {
   SystemTaskListResponse,
   SystemTaskFilters,
   SystemTaskResponse,
+  PaymentAutoSwitchGroupRequest,
+  TokenLimitsRequest,
   UpdateOptionRequest,
   UpdateOptionResponse,
   UpdatePasskeyDomainsRequest,
@@ -41,6 +43,24 @@ export async function getSystemOptions() {
 
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+  return res.data
+}
+
+export async function updateTokenLimits(request: TokenLimitsRequest) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/token_limits',
+    request
+  )
+  return res.data
+}
+
+export async function updatePaymentAutoSwitchGroup(
+  request: PaymentAutoSwitchGroupRequest
+) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/payment_auto_switch_group',
+    request
+  )
   return res.data
 }
 

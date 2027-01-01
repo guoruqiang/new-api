@@ -36,6 +36,7 @@ import { Button } from '@/components/ui/button'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -104,7 +105,7 @@ export function SignUpForm({
     name: 'confirmPassword',
   })
 
-  const emailValue = form.watch('email')
+  const emailValue = useWatch({ control: form.control, name: 'email' })
   const registrationEnabled =
     status?.register_enabled ?? status?.data?.register_enabled ?? true
   const passwordRegisterEnabled =
@@ -136,13 +137,9 @@ export function SignUpForm({
     )
   }, [status])
 
-  useEffect(() => {
-    if (requiresLegalConsent) {
-      setAgreedToLegal(false)
-    } else {
-      setAgreedToLegal(true)
-    }
-  }, [requiresLegalConsent])
+  if (!requiresLegalConsent && agreedToLegal) {
+    setAgreedToLegal(false)
+  }
 
   useEffect(() => {
     const aff = new URLSearchParams(window.location.search).get('aff')?.trim()
@@ -347,6 +344,11 @@ export function SignUpForm({
                   <FormLabel>
                     {t('Email (required for verification)')}
                   </FormLabel>
+                  <FormDescription>
+                    {t(
+                      'This site only allows education email registration, such as edu.cn.'
+                    )}
+                  </FormDescription>
                   <FormControl>
                     <Input
                       placeholder={t('name@example.com')}

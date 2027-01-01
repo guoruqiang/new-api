@@ -39,6 +39,9 @@ const defaultSecuritySettings: SecuritySettings = {
   'fetch_setting.allowed_ports': [],
   'fetch_setting.apply_ip_filter_for_domain': false,
   'token_setting.max_user_tokens': 1000,
+  'token_setting.initial_tokens':
+    '{"enabled":false,"rules":[{"group":"","count":1}]}',
+  'token_setting.initial_token_groups': [],
 }
 
 export function SecuritySettings() {
